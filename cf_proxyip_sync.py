@@ -140,27 +140,44 @@ def parse_check_response(body, ip):
 
 
 def check_ip(ip, base_url, timeout=10):
-    """测一个 IP，成功返回解析结果；请求级失败返回 {'ip','error',...}。
-
-    返回值区分两种失败：
-      - None            ：接口判定该 IP 无效（success=false/地区不匹配）
-      - {'error': 原因} ：请求本身失败（超时/连接失败/HTTP错误）
-    """
-    url = base_url.format(ip=ip)
-    req = urllib.request.Request(url, headers={"User-Agent": "cf-proxyip-sync/1.0"})
+    """使用 Python 标准库直连目标 IP:443 请求 /cdn-cgi/trace 获取真实 colo 和延迟（无需 CF_CHECK_URL）。"""
+    t0 = time.time()
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-        return parse_check_response(body, ip)
+        with socket.create_connection((ip, 443), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname="www.cloudflare.com") as ssock:
+                req = (
+                    "GET /cdn-cgi/trace HTTP/1.1\r\n"
+                    "Host: www.cloudflare.com\r\n"
+                    "User-Agent: cf-proxyip-sync/1.0\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                ssock.sendall(req.encode("utf-8"))
+                data = b""
+                while True:
+                    chunk = ssock.recv(2048)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if len(data) > 4096:
+                        break
+        latency = int((time.time() - t0) * 1000)
+        text = data.decode("utf-8", errors="replace")
+        colo = ""
+        for line in text.splitlines():
+            if line.startswith("colo="):
+                colo = line.split("=", 1)[1].strip().upper()
+                break
+        if colo in COLO_TO_REGION:
+            return {"ip": ip, "region": COLO_TO_REGION[colo], "colo": colo, "latency": latency}
+        return None
     except socket.timeout:
         return {"ip": ip, "error": "超时"}
-    except urllib.error.URLError as e:
-        reason = getattr(e, "reason", None)
-        if isinstance(reason, socket.timeout):
-            return {"ip": ip, "error": "超时"}
-        return {"ip": ip, "error": f"连接失败({reason})"}
     except Exception as e:
-        return {"ip": ip, "error": f"异常({type(e).__name__})"}
+        return {"ip": ip, "error": f"连接失败({type(e).__name__})"}
+
 
 
 def _err_summary(results):
